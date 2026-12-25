@@ -13,20 +13,48 @@ $timer = [Diagnostics.Stopwatch]::StartNew()
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+$code = 'killaura|autocrystal|crystalaura|aimassist|triggerbot|autoclicker|selfdestruct|wurstclient|meteordevelopment|liquidbounce'
+$latin = [Text.Encoding]::GetEncoding(28591)
+
+# محتوای داخل jar را می‌خواند، نه فقط اسم آن
+function Test-Jar($path) {
+    $zip = $null
+    try {
+        $zip = [IO.Compression.ZipFile]::OpenRead($path)
+        foreach ($e in $zip.Entries) {
+            if ($e.FullName -match $code) { return "داخل jar: $($e.FullName)" }
+            if ($e.Name -like '*.class' -and $e.Length -lt 1MB) {
+                $m = New-Object IO.MemoryStream
+                $st = $e.Open(); $st.CopyTo($m); $st.Dispose()
+                if ($latin.GetString($m.ToArray()) -match $code) { return "متن '$($Matches[0])' در $($e.FullName)" }
+            }
+        }
+    } catch { return 'ERROR' } finally { if ($zip) { $zip.Dispose() } }
+}
+
 Write-Host 'Mods...'
 $mc = Join-Path $env:APPDATA '.minecraft'
-Get-ChildItem "$mc\mods","$mc\versions" -Recurse -File -Filter *.jar -ErrorAction SilentlyContinue | ForEach-Object {
-    $level = 'ok'; $why = 'نشانه‌ای پیدا نشد'
-    if ($_.Name -match $cheat) { $level = 'bad'; $why = 'اسم چیت در نام فایل' }
+$mods = @(Get-ChildItem "$mc\mods","$mc\versions" -Recurse -File -Filter *.jar -ErrorAction SilentlyContinue)
+$hash = @{}
+$mods | ForEach-Object { $hash[$_.FullName] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA1).Hash.ToLower() }
+$known = $null
+if ($mods.Count) {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $json = @{hashes=@($hash.Values); algorithm='sha1'} | ConvertTo-Json
+        $known = Invoke-RestMethod -Method Post -Uri 'https://api.modrinth.com/v2/version_files' -ContentType 'application/json' -Body $json -UserAgent 'SS-Checker' -TimeoutSec 20
+    } catch { Add-Row 'warn' 'Modrinth' 'بررسی Hash انجام نشد' 'اتصال برقرار نشد' }
+}
+foreach ($f in $mods) {
+    $verified = $known -and $known.PSObject.Properties[$hash[$f.FullName]]
+    if ($f.Name -match $cheat) { Add-Row 'bad' 'Mods' $f.FullName 'اسم چیت در نام فایل' }
+    elseif ($verified) { Add-Row 'ok' 'Mods' $f.FullName 'فایل اصلی ثبت‌شده در Modrinth' }
     else {
-        try {
-            $zip = [IO.Compression.ZipFile]::OpenRead($_.FullName)
-            $hit = $zip.Entries | Where-Object { $_.FullName -match $cheat } | Select-Object -First 1
-            if ($hit) { $level = 'bad'; $why = "داخل jar: $($hit.FullName)" }
-            $zip.Dispose()
-        } catch { $level = 'warn'; $why = 'jar باز نشد' }
+        $hit = Test-Jar $f.FullName
+        if ($hit -eq 'ERROR') { Add-Row 'warn' 'Mods' $f.FullName 'jar باز نشد' }
+        elseif ($hit) { Add-Row 'bad' 'Mods' $f.FullName $hit }
+        else { Add-Row 'warn' 'Mods' $f.FullName 'در Modrinth پیدا نشد (ناشناس)' }
     }
-    Add-Row $level 'Mods' $_.FullName $why
 }
 
 Write-Host 'Files...'
@@ -45,6 +73,37 @@ Where-Object { $_.Extension -match $ext -and $_.FullName -notmatch $other -and $
         Add-Row 'warn' 'Files' $_.FullName $why
     }
     else { Write-Host "Check $($_.Name)  [OK]" -ForegroundColor Green }
+}
+
+Write-Host 'Content / Fake extension...'
+$scan = @("$env:USERPROFILE\Downloads", [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments'), $env:TEMP, $mc)
+Get-ChildItem $scan -Recurse -Depth 3 -Force -File -ErrorAction SilentlyContinue |
+Where-Object { $_.Extension -match '^\.(jar|zip|png|jpe?g|gif|txt|log|cfg|mp3|mp4|pdf)$' -and $_.Length -gt 3 -and $_.Length -lt 50MB -and $_.FullName -notmatch $other -and $_.FullName -notlike "$mc\mods\*" -and $_.FullName -notlike "$mc\versions\*" -and $_.FullName -notlike "$mc\libraries\*" } | ForEach-Object {
+    $file = $_
+    if ($file.Extension -eq '.jar') {
+        $hit = Test-Jar $file.FullName
+        if ($hit -and $hit -ne 'ERROR') { Add-Row 'bad' 'Content' $file.FullName $hit }
+        return
+    }
+    try {
+        $st = [IO.File]::OpenRead($file.FullName)
+        $b = New-Object byte[] 2
+        $null = $st.Read($b, 0, 2); $st.Dispose()
+    } catch { return }
+    $magic = $latin.GetString($b)
+    if ($file.Extension -eq '.zip') { return }
+    if ($magic -ceq 'MZ') { Add-Row 'warn' 'Fake extension' $file.FullName 'در اصل exe یا dll است' }
+    elseif ($magic -ceq 'PK') {
+        $hit = Test-Jar $file.FullName
+        if ($hit -and $hit -ne 'ERROR') { Add-Row 'bad' 'Fake extension' $file.FullName $hit }
+        else {
+            try {
+                $z = [IO.Compression.ZipFile]::OpenRead($file.FullName)
+                if ($z.Entries | Where-Object Name -like '*.class') { Add-Row 'warn' 'Fake extension' $file.FullName 'در اصل jar است' }
+                $z.Dispose()
+            } catch {}
+        }
+    }
 }
 
 Write-Host 'Java...'
@@ -70,18 +129,27 @@ Where-Object { ($_.Name -match $cheat -or $_.Name -match '\.(jar|ahk)$') -and "$
 
 Write-Host 'Deleted / Renamed...'
 if ($admin) {
-    $head = 'Usn','Name','Len','ReasonNo','Reason','Time'
-    cmd /c "fsutil usn readjournal $env:SystemDrive csv | findstr /i /c:.jar /c:.ahk /c:.dll /c:.exe /c:.lua" |
-    Where-Object { $_ -match '^\d+,' -and ($_ -match $cheat -or $_ -match '\.(jar|ahk)"?,') } |
-    ConvertFrom-Csv -Header $head | ForEach-Object {
+    $head = 'Usn','Name','Len','ReasonNo','Reason','Time','AttrNo','Attr','FileId'
+    $old = @{}; $seen = @{}
+    $interest = '\.(jar|ahk)$'
+    cmd /c "fsutil usn readjournal $env:SystemDrive csv | findstr /i /c:.jar /c:.ahk /c:.dll /c:.exe /c:.lua /c:0x00001000 /c:0x00002000" |
+    Where-Object { $_ -match '^\d+,' } | ConvertFrom-Csv -Header $head | ForEach-Object {
         $r = [Convert]::ToInt64($_.ReasonNo, 16)
-        $type = $null
-        if ($r -band 0x200) { $type = 'Deleted' }
-        elseif ($r -band 0x1000) { $type = 'Rename (old name)' }
-        elseif ($r -band 0x2000) { $type = 'Rename (new name)' }
-        if ($type) {
-            if ($_.Name -match $cheat) { Add-Row 'bad' $type $_.Name $_.Time }
-            elseif ($_.Name -match '\.(jar|ahk)$') { Add-Row 'warn' $type $_.Name $_.Time }
+        if ($r -band 0x1000) { $old[$_.FileId] = $_.Name; return }
+        $type = $null; $item = $_.Name
+        if (($r -band 0x2000) -and $old.ContainsKey($_.FileId)) {
+            $from = $old[$_.FileId]; $old.Remove($_.FileId)
+            if ($from -ne $_.Name -and ($from -match $interest -or $_.Name -match $interest -or "$from $($_.Name)" -match $cheat)) {
+                $type = 'Renamed'; $item = "$from → $($_.Name)"
+            }
+        }
+        elseif ($r -band 0x200) {
+            if ($_.Name -match $interest -or $_.Name -match $cheat) { $type = 'Deleted' }
+        }
+        if ($type -and -not $seen["$type$item"]) {
+            $seen["$type$item"] = $true
+            $level = if ($item -match $cheat) { 'bad' } else { 'warn' }
+            Add-Row $level $type $item $_.Time
         }
     }
 } else {
