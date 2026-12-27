@@ -1,10 +1,4 @@
-# SS-Checker: فقط می‌خواند و گزارش را روی همین سیستم می‌سازد؛ فقط همان گزارش را (با تأیید خودت) پاک می‌کند
-$Deep = $false   # $true = بررسی کامل همه کلاس‌ها (خیلی کندتر)
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Write-Host 'This checker scans your Minecraft folders, running Java, Recycle Bin and deleted-file history.' -ForegroundColor Cyan
-Write-Host 'The report is saved on THIS computer only. Only file hashes (no names or paths) are sent to api.modrinth.com.' -ForegroundColor Cyan
-if ((Read-Host 'Type YES to agree') -ne 'YES') { return }
-
+# SS-Checker: فقط می‌خواند و گزارش می‌سازد؛ چیزی را پاک یا تغییر نمی‌دهد
 $cheat = 'wurst|meteor-client|meteorclient|liquidbounce|aristois|vape(lite|v4|client)?\b|prestige|krypton|doomsday|killaura|aimassist|autoclick|auto-click|triggerbot|autocrystal|xray|x-ray|injector'
 $ext = '\.(jar|dll|exe|ahk|lua|py|bat|cmd|ps1|zip)$'
 $rows = New-Object System.Collections.Generic.List[object]
@@ -17,175 +11,50 @@ function Add-Row($level, $section, $item, $why) {
     $added[$key] = $true
     $c = @{bad='Red'; warn='Yellow'; ok='Green'}[$level]
     $t = @{bad='CHEAT?'; warn='SUSPICIOUS'; ok='OK'}[$level]
-    # چاپ هزاران خط سالم اسکن را کند می‌کند
-    if ($level -ne 'ok') { Write-Host "Check $(("$item" -split '\\')[-1])  [$t]  ($section)" -ForegroundColor $c }
+    Write-Host "Check $(("$item" -split '\\')[-1])  [$t]  ($section)" -ForegroundColor $c
     $rows.Add([pscustomobject]@{Level=$level; Section=$section; Item="$item"; Why="$why"})
 }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $code = 'killaura|autocrystal|crystalaura|aimassist|triggerbot|autoclicker|selfdestruct|wurstclient|meteordevelopment|liquidbounce'
+$latin = [Text.Encoding]::GetEncoding(28591)
 
-# ---------- موتور اسکن چندهسته‌ای (C#) ----------
-$cs = @'
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.IO.Compression;
-using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using System.Text;
-using System.Text.RegularExpressions;
-using System.Threading.Tasks;
-
-public class ScanResult {
-    public string Magic = "";
-    public string Hit;
-    public string Word;
-    public List<string> Streams = new List<string>();
-    public List<long> Sizes = new List<long>();
+# محتوای داخل jar را می‌خواند، نه فقط اسم آن
+function Test-Jar($path) {
+    $zip = $null
+    try {
+        $zip = [IO.Compression.ZipFile]::OpenRead($path)
+        foreach ($e in $zip.Entries) {
+            if ($e.FullName -match $code) { return "داخل jar: $($e.FullName)" }
+            if ($e.Name -like '*.class' -and $e.Length -lt 1MB) {
+                $m = New-Object IO.MemoryStream
+                $st = $e.Open(); $st.CopyTo($m); $st.Dispose()
+                if ($latin.GetString($m.ToArray()) -match $code) { return "متن '$($Matches[0])' در $($e.FullName)" }
+            }
+        }
+    } catch { return 'ERROR' } finally { if ($zip) { $zip.Dispose() } }
 }
 
-public static class FastScan {
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct StreamData {
-        public long Size;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 296)] public string Name;
-    }
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr FindFirstStreamW(string path, int level, out StreamData data, int flags);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool FindNextStreamW(IntPtr handle, out StreamData data);
-    [DllImport("kernel32.dll")]
-    static extern bool FindClose(IntPtr handle);
-
-    static readonly Encoding Latin = Encoding.GetEncoding(28591);
-
-    static FileStream Open(string p) {
-        return new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-    }
-
-    static ParallelOptions Options() {
-        ParallelOptions o = new ParallelOptions();
-        o.MaxDegreeOfParallelism = Math.Max(2, Math.Min(8, Environment.ProcessorCount));
-        return o;
-    }
-
-    public static string[] Hashes(string[] paths) {
-        string[] result = new string[paths.Length];
-        Parallel.For(0, paths.Length, Options(), i => {
-            try {
-                using (FileStream fs = Open(paths[i]))
-                using (SHA1 sha = SHA1.Create())
-                    result[i] = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
-            } catch { }
-        });
-        return result;
-    }
-
-    static void ReadStreams(string path, ScanResult r) {
-        try {
-            string p = path.StartsWith("\\\\") ? path : "\\\\?\\" + path;
-            StreamData d;
-            IntPtr h = FindFirstStreamW(p, 0, out d, 0);
-            if (h == new IntPtr(-1)) return;
-            try {
-                do {
-                    int end = d.Name.LastIndexOf(':');
-                    if (end <= 1) continue;
-                    string name = d.Name.Substring(1, end - 1);
-                    if (d.Size > 1024 && !name.Equals("Zone.Identifier", StringComparison.OrdinalIgnoreCase)
-                        && !name.Equals("SmartScreen", StringComparison.OrdinalIgnoreCase)) {
-                        r.Streams.Add(name); r.Sizes.Add(d.Size);
-                    }
-                } while (FindNextStreamW(h, out d));
-            } finally { FindClose(h); }
-        } catch { }
-    }
-
-    static string Jar(string path, Regex code, bool namesOnly) {
-        try {
-            using (FileStream fs = Open(path))
-            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read)) {
-                foreach (ZipArchiveEntry e in zip.Entries)
-                    if (code.IsMatch(e.FullName)) return "داخل jar: " + e.FullName;
-                if (namesOnly) return null;
-                foreach (ZipArchiveEntry e in zip.Entries) {
-                    if (!e.Name.EndsWith(".class", StringComparison.OrdinalIgnoreCase) || e.Length >= 1048576) continue;
-                    using (Stream s = e.Open())
-                    using (MemoryStream m = new MemoryStream((int)e.Length)) {
-                        s.CopyTo(m);
-                        Match x = code.Match(Latin.GetString(m.GetBuffer(), 0, (int)m.Length));
-                        if (x.Success) return "متن '" + x.Value + "' در " + e.FullName;
-                    }
-                }
-            }
-        } catch { return "ERROR"; }
-        return null;
-    }
-
-    static string Text(string path, Regex code) {
-        try {
-            using (FileStream fs = Open(path)) {
-                Stream s = fs;
-                if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)) s = new GZipStream(fs, CompressionMode.Decompress);
-                using (StreamReader reader = new StreamReader(s)) {
-                    string line;
-                    while ((line = reader.ReadLine()) != null) {
-                        Match x = code.Match(line);
-                        if (x.Success) return x.Value;
-                    }
-                }
-            }
-        } catch { }
-        return null;
-    }
-
-    public static ScanResult[] Scan(string[] paths, long[] sizes, bool[] heavy, bool[] verified, string pattern) {
-        Regex code = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-        Regex textFile = new Regex(@"\.(log|log\.gz|txt|json|cfg|toml|properties)$", RegexOptions.IgnoreCase);
-        ScanResult[] result = new ScanResult[paths.Length];
-        Parallel.For(0, paths.Length, Options(), i => {
-            ScanResult r = new ScanResult();
-            result[i] = r;
-            string p = paths[i];
-            if (!heavy[i]) ReadStreams(p, r);
-            if (sizes[i] > 3) {
-                try {
-                    using (FileStream fs = Open(p)) {
-                        byte[] b = new byte[2];
-                        fs.Read(b, 0, 2);
-                        r.Magic = Latin.GetString(b);
-                    }
-                } catch { }
-            }
-            string ext = Path.GetExtension(p).ToLowerInvariant();
-            if (!verified[i] && (ext == ".jar" || ext == ".zip" || r.Magic == "PK") && sizes[i] < 209715200)
-                r.Hit = Jar(p, code, heavy[i]);
-            // کتابخانه‌ها و فایل‌های صدا/تصویر بازی متن لاگ ندارند
-            if (!heavy[i] && sizes[i] < 5242880 && textFile.IsMatch(p)) r.Word = Text(p, code);
-        });
-        return result;
-    }
+# دو بایت اول فایل (برای تشخیص پسوند قلابی)
+function Get-Magic($path) {
+    try {
+        $st = [IO.File]::OpenRead($path)
+        $b = New-Object byte[] 2
+        $null = $st.Read($b, 0, 2); $st.Dispose()
+        return $latin.GetString($b)
+    } catch { return '' }
 }
-'@
-if ($PSVersionTable.PSEdition -eq 'Core') { Add-Type -TypeDefinition $cs }
-else { Add-Type -TypeDefinition $cs -ReferencedAssemblies 'System.IO.Compression' }
 
-# مخفی بودن هر پوشه فقط یک بار حساب می‌شود
-$dirCache = @{}
-function Get-HiddenDir($dir) {
-    if (-not $dir -or -not $dir.Parent) { return '' }
-    $k = $dir.FullName
-    if (-not $dirCache.ContainsKey($k)) {
-        $dirCache[$k] = if ($dir.Name -notin 'AppData', 'ProgramData' -and ($dir.Attributes -band [IO.FileAttributes]::Hidden)) { "داخل پوشه مخفی: $($dir.Name)" }
-                        else { Get-HiddenDir $dir.Parent }
-    }
-    return $dirCache[$k]
-}
+# آیا خود فایل یا یکی از پوشه‌های بالای آن مخفی است؟
 function Test-Hidden($file) {
     if ($file.Attributes -band [IO.FileAttributes]'Hidden, System') { return 'خود فایل مخفی است' }
-    return Get-HiddenDir $file.Directory
+    $d = $file.Directory
+    while ($d -and $d.Parent) {
+        if ($d.Name -notin 'AppData', 'ProgramData' -and ($d.Attributes -band [IO.FileAttributes]::Hidden)) { return "داخل پوشه مخفی: $($d.Name)" }
+        $d = $d.Parent
+    }
 }
 
 # ---------- پیدا کردن پوشه کلاینت ----------
@@ -220,28 +89,15 @@ if (-not $clients.Count) {
 }
 $clients | ForEach-Object { Write-Host "Client folder: $_" -ForegroundColor Cyan }
 
-# خواندن تاریخچه حذف از همین الان و همزمان با اسکن شروع می‌شود
-$usn = $null
-if ($admin) {
-    $psi = New-Object Diagnostics.ProcessStartInfo
-    $psi.FileName = 'cmd.exe'
-    $psi.Arguments = "/c fsutil usn readjournal $env:SystemDrive csv | findstr /i /c:.jar /c:.ahk /c:.dll /c:.exe /c:.lua /c:0x00001000 /c:0x00002000"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $proc = [Diagnostics.Process]::Start($psi)
-    $usn = $proc.StandardOutput.ReadToEndAsync()
-}
-
 # همه فایل‌ها، بدون محدودیت عمق و پسوند
 $files = @(Get-ChildItem -LiteralPath $clients -Recurse -Force -File -ErrorAction SilentlyContinue)
 Write-Host "Total files: $($files.Count)" -ForegroundColor Cyan
 
 Write-Host 'Modrinth...'
 $hash = @{}
-$jars = @($files | Where-Object { $_.Extension -in '.jar', '.zip' } | ForEach-Object { $_.FullName })
-if ($jars.Count) {
-    $h = [FastScan]::Hashes([string[]]$jars)
-    for ($n = 0; $n -lt $jars.Count; $n++) { if ($h[$n]) { $hash[$jars[$n]] = $h[$n] } }
+$files | Where-Object { $_.Extension -in '.jar', '.zip' } | ForEach-Object {
+    $h = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA1 -ErrorAction SilentlyContinue
+    if ($h) { $hash[$_.FullName] = $h.Hash.ToLower() }
 }
 $known = $null
 if ($hash.Count) {
@@ -252,41 +108,56 @@ if ($hash.Count) {
     } catch { Add-Row 'warn' 'Modrinth' 'بررسی Hash انجام نشد' 'اتصال برقرار نشد' }
 }
 
-Write-Host 'Scanning all files...'
-$batch = 300
-for ($start = 0; $start -lt $files.Count; $start += $batch) {
-    Write-Progress -Activity 'Scanning' -Status "$start / $($files.Count)" -PercentComplete ($start * 100 / $files.Count)
-    $part = @($files[$start..([Math]::Min($start + $batch, $files.Count) - 1)])
-    $paths = [string[]]@($part | ForEach-Object { $_.FullName })
-    $sizes = [long[]]@($part | ForEach-Object { $_.Length })
-    # پوشه‌های خود بازی (کتابخانه، جاوا، صدا و تصویر) سبک‌تر بررسی می‌شوند
-    $light = [bool[]]@($paths | ForEach-Object { -not $Deep -and $_ -match '\\(libraries|runtime|assets|processedMods|remappedJars)\\' })
-    $ok = [bool[]]@($paths | ForEach-Object { [bool]($known -and $hash[$_] -and $known.PSObject.Properties[$hash[$_]]) })
-    $results = [FastScan]::Scan($paths, $sizes, $light, $ok, $code)
+# متن لاگ‌ها و کانفیگ‌ها (فایل gz هم باز می‌شود)
+function Test-Text($path) {
+    $fs = $null
+    try {
+        $fs = New-Object IO.FileStream($path, 'Open', 'Read', 'ReadWrite')
+        $src = $fs
+        if ($path -like '*.gz') { $src = New-Object IO.Compression.GZipStream($fs, [IO.Compression.CompressionMode]::Decompress) }
+        $reader = New-Object IO.StreamReader($src)
+        if ($reader.ReadToEnd() -match $code) { return $Matches[0] }
+    } catch {} finally { if ($fs) { $fs.Dispose() } }
+}
 
-    for ($n = 0; $n -lt $part.Count; $n++) {
-        $file = $part[$n]; $r = $results[$n]; $path = $paths[$n]
-        $x = $file.Extension.ToLower()
-        $section = if ($path -match '\\mods\\') { 'Mods' } else { 'Files' }
+Write-Host 'Scanning all files (this can take a few minutes)...'
+$i = 0
+foreach ($file in $files) {
+    $i++
+    if ($i % 100 -eq 0) { Write-Progress -Activity 'Scanning' -Status "$i / $($files.Count)" -PercentComplete ($i * 100 / $files.Count) }
+    $path = $file.FullName
+    $x = $file.Extension.ToLower()
+    $section = if ($path -match '\\mods\\') { 'Mods' } else { 'Files' }
 
-        # داده پنهان پشت فایل
-        for ($s = 0; $s -lt $r.Streams.Count; $s++) {
-            $level = if ($r.Streams[$s] -match $cheat) { 'bad' } else { 'warn' }
-            Add-Row $level 'ADS' $path "داده پنهان: $($r.Streams[$s]) ($([int]($r.Sizes[$s]/1KB)) KB)"
-        }
+    # داده پنهان پشت فایل
+    Get-Item -LiteralPath $path -Stream * -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Stream -notin ':$DATA', 'Zone.Identifier', 'SmartScreen' -and $_.Length -gt 1KB } |
+    ForEach-Object {
+        $level = if ($_.Stream -match $cheat) { 'bad' } else { 'warn' }
+        Add-Row $level 'ADS' $path "داده پنهان: $($_.Stream) ($([int]($_.Length/1KB)) KB)"
+    }
 
-        $how = Test-Hidden $file
-        if ($file.Name -match $cheat) { Add-Row 'bad' $section $path 'اسم چیت در نام فایل' }
-        elseif ($r.Hit -and $r.Hit -ne 'ERROR') { Add-Row 'bad' $section $path $r.Hit }
-        elseif ($r.Magic -ceq 'MZ' -and $x -notin '.exe', '.dll', '.node', '.pyd') { Add-Row 'warn' 'Fake extension' $path 'در اصل exe یا dll است' }
-        elseif ($x -eq '.ahk') { Add-Row 'warn' $section $path 'اسکریپت AutoHotkey' }
-        elseif ($how) { Add-Row 'warn' 'Hidden' $path $how }
-        elseif ($r.Hit -eq 'ERROR' -and $x -eq '.jar') { Add-Row 'warn' $section $path 'jar باز نشد' }
-        elseif ($r.Word) { Add-Row 'warn' 'Logs' $path "کلمه '$($r.Word)' داخل متن (ممکن است فقط چت باشد)" }
-        elseif ($ok[$n]) { Add-Row 'ok' $section $path 'فایل اصلی ثبت‌شده در Modrinth' }
+    $verified = $known -and $hash[$path] -and $known.PSObject.Properties[$hash[$path]]
+    $magic = ''
+    if ($file.Length -gt 3) { $magic = Get-Magic $path }
+    $hit = $null
+    if (-not $verified -and ($x -in '.jar', '.zip' -or $magic -ceq 'PK') -and $file.Length -lt 200MB) { $hit = Test-Jar $path }
+    $how = Test-Hidden $file
+
+    if ($file.Name -match $cheat) { Add-Row 'bad' $section $path 'اسم چیت در نام فایل' }
+    elseif ($hit -and $hit -ne 'ERROR') { Add-Row 'bad' $section $path $hit }
+    elseif ($magic -ceq 'MZ' -and $x -notin '.exe', '.dll', '.node', '.pyd') { Add-Row 'warn' 'Fake extension' $path 'در اصل exe یا dll است' }
+    elseif ($x -eq '.ahk') { Add-Row 'warn' $section $path 'اسکریپت AutoHotkey' }
+    elseif ($how) { Add-Row 'warn' 'Hidden' $path $how }
+    elseif ($hit -eq 'ERROR' -and $x -eq '.jar') { Add-Row 'warn' $section $path 'jar باز نشد' }
+    else {
+        $word = $null
+        if ($path -match '\.(log|log\.gz|txt|json|cfg|toml|properties)$' -and $file.Length -lt 5MB) { $word = Test-Text $path }
+        if ($word) { Add-Row 'warn' 'Logs' $path "کلمه '$word' داخل متن (ممکن است فقط چت باشد)" }
+        elseif ($verified) { Add-Row 'ok' $section $path 'فایل اصلی ثبت‌شده در Modrinth' }
         elseif ($section -eq 'Mods' -and $x -eq '.jar') { Add-Row 'warn' 'Mods' $path 'در Modrinth پیدا نشد (ناشناس)' }
-        # فقط فایل‌های اجرایی سالم فرستاده می‌شوند، نه هزاران صدا و عکس
         elseif ($x -in '.jar', '.zip', '.exe', '.dll') { Add-Row 'ok' $section $path 'مورد مشکوکی پیدا نشد' }
+        else { Write-Host "Check $($file.Name)  [OK]" -ForegroundColor Green }
     }
 }
 Write-Progress -Activity 'Scanning' -Completed
@@ -317,7 +188,7 @@ if ($admin) {
     $head = 'Usn','Name','Len','ReasonNo','Reason','Time','AttrNo','Attr','FileId'
     $old = @{}; $seen = @{}
     $interest = '\.(jar|ahk)$'
-    $usn.Result -split "`r?`n" |
+    cmd /c "fsutil usn readjournal $env:SystemDrive csv | findstr /i /c:.jar /c:.ahk /c:.dll /c:.exe /c:.lua /c:0x00001000 /c:0x00002000" |
     Where-Object { $_ -match '^\d+,' } | ConvertFrom-Csv -Header $head | ForEach-Object {
         $r = [Convert]::ToInt64($_.ReasonNo, 16)
         if ($r -band 0x1000) { $old[$_.FileId] = $_.Name; return }
@@ -341,122 +212,146 @@ if ($admin) {
     Add-Row 'warn' 'Deleted / Renamed' 'بررسی نشد' 'PowerShell را Run as administrator کنید'
 }
 
-Write-Host "Scan time: $([int]$timer.Elapsed.TotalSeconds) s" -ForegroundColor Cyan
+# ---------- گزارش ----------
+$bad  = @($rows | Where-Object Level -eq 'bad').Count
+$warn = @($rows | Where-Object Level -eq 'warn').Count
+$ok   = @($rows | Where-Object Level -eq 'ok').Count
 
-# ---------- ساخت گزارش روی همین سیستم (چیزی به سایت فرستاده نمی‌شود) ----------
-$template = @'
-<!doctype html>
-<html lang="fa" dir="rtl">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>نتیجه بررسی SS</title>
-<link href="https://fonts.googleapis.com/css2?family=Handjet:wght@500;700&display=swap" rel="stylesheet">
+$titles = [ordered]@{
+    'Hidden'='فایل‌های مخفی'; 'ADS'='داده پنهان پشت فایل'; 'Java'='بازی در حال اجرا'; 'Mods'='مادها'
+    'Files'='فایل‌های کلاینت'; 'Logs'='لاگ‌ها و کانفیگ‌ها'; 'Fake extension'='پسوند قلابی'
+    'RecycleBin'='سطل زباله'; 'Deleted'='پاک‌شده‌ها'; 'Renamed'='تغییر نام‌ها'
+    'Modrinth'='وضعیت Modrinth'; 'Deleted / Renamed'='تاریخچه حذف'
+}
+$label = @{bad='چیت'; warn='مشکوک'; ok='اوکی'}
+$order = @{bad=0; warn=1; ok=2}
+function Enc($s) { [Net.WebUtility]::HtmlEncode("$s") }
+
+$nav = New-Object Text.StringBuilder
+$body = New-Object Text.StringBuilder
+foreach ($key in $titles.Keys) {
+    $list = @($rows | Where-Object Section -eq $key | Sort-Object { $order[$_.Level] })
+    if (-not $list.Count) { continue }
+    $null = $nav.AppendLine("<button data-cat='$(Enc $key)'><span>$($titles[$key])</span><i>$($list.Count)</i></button>")
+    $null = $body.AppendLine("<section data-cat='$(Enc $key)'><h2>$($titles[$key])</h2>")
+    foreach ($row in $list) {
+        $name = ($row.Item -split '\\')[-1]
+        $actions = ''
+        if ($row.Item -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $row.Item)) {
+            $dir = [IO.Path]::GetDirectoryName($row.Item)
+            $uri = ([Uri]$dir).AbsoluteUri
+            $cmd = 'explorer /select,"' + $row.Item + '"'
+            $actions = "<div class='act'><a href='$(Enc $uri)' target='_blank'>باز کردن پوشه</a><button data-cmd='$(Enc $cmd)'>کپی دستور نمایش فایل</button></div>"
+        }
+        $null = $body.AppendLine("<article class='row $($row.Level)'><span class='tag'>$($label[$row.Level])</span><div class='info'><b dir='ltr'>$(Enc $name)</b><small>$(Enc $row.Why)</small><code dir='ltr'>$(Enc $row.Item)</code></div>$actions</article>")
+    }
+    $null = $body.AppendLine('</section>')
+}
+
+$verdict = if ($bad) { "$bad مورد احتمال چیت" } elseif ($warn) { "$warn مورد نیاز به بررسی" } else { 'چیز مشکوکی پیدا نشد' }
+$state = if ($bad) { 'bad' } elseif ($warn) { 'warn' } else { 'ok' }
+$info = Enc "$env:COMPUTERNAME / $env:USERNAME / $(Get-Date -Format 'yyyy-MM-dd HH:mm') / $([int]$timer.Elapsed.TotalSeconds)s"
+
+$out = Join-Path ([Environment]::GetFolderPath('Desktop')) 'SS-Report.html'
+@"
+<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'><title>گزارش SS</title>
+<link rel='stylesheet' href='https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;800&display=swap'>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font:500 21px/1.35 Handjet,Tahoma,monospace;color:#2b2b2b;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;background:#4a3322;image-rendering:pixelated}
-.panel{width:min(940px,100%);background:#c6c6c6;border:4px solid #000;box-shadow:inset 4px 4px #fff,inset -4px -4px #555,0 14px 0 #0006;padding:16px}
-header{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px}
-h1{font-size:32px}h2{font-size:28px;overflow-wrap:anywhere;margin-bottom:12px}
-.main{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
-.sunk{background:#8b8b8b;border:3px solid;border-color:#373737 #fff #fff #373737}
-.list{height:360px;overflow:auto;padding:3px;scrollbar-color:#c6c6c6 #555}
-button{font:inherit;cursor:pointer;background:#6f6f6f;color:#fff;text-shadow:2px 2px #222;border:3px solid;border-color:#aaa #333 #333 #aaa}
-button:hover{background:#7b86b8}
-button.on{background:#565f93;border-color:#fff}
-button:focus-visible{outline:3px solid #ffff55}
-.item{display:flex;align-items:center;gap:8px;width:100%;padding:8px;text-align:right}
-.item .text{flex:1;min-width:0;direction:ltr;text-align:right}
-.item small{display:block;font:14px/1.4 Consolas,monospace;color:#eee;text-shadow:1px 1px #222;overflow-wrap:anywhere}
-.gem{width:16px;height:16px;flex:none;border:3px solid #000;background:#ff4b4b}
-.warn .gem{background:#ffcf33}.ok .gem{background:#4be06a}
-.info{padding:12px;color:#fff;text-shadow:2px 2px #222}
-.path{direction:ltr;text-align:left;overflow-wrap:anywhere;color:#eee;margin:6px 0}
-.copy{padding:6px 18px;margin-top:10px}
-.tabs{display:flex;flex-wrap:wrap;gap:4px;margin-top:14px}
-.tabs button{padding:10px 16px;flex:1}
-@media(max-width:700px){.main{grid-template-columns:1fr}.list{height:220px}}
-footer{margin-top:28px;font-size:17px;text-align:center;color:#fff;text-shadow:2px 2px #000}
-[hidden]{display:none!important}
-</style>
-</head>
-<body>
-<main class="panel">
-  <header><h1>نتیجه بررسی</h1><bdi>__INFO__</bdi></header>
-  <div class="main">
-    <div class="list sunk" id="list"></div>
-    <section aria-live="polite">
-      <h2 id="name" dir="auto"></h2>
-      <div class="info sunk">
-        <div id="why"></div><div class="path" id="path"></div>
-        <button class="copy" id="copy">کپی مسیر</button>
-      </div>
-    </section>
-  </div>
-  <nav class="tabs" id="tabs"></nav>
-</main>
-<footer dir="ltr">Created By Larptin<br>Copyright © 2026</footer>
+:root{--bg:#101a24;--panel:#182635;--line:#2b3f54;--text:#e8f0f7;--mute:#8fa6bc;--bad:#ff5a67;--warn:#f5c04a;--ok:#4fc98a;color-scheme:dark}
+*{box-sizing:border-box}
+body{font-family:Vazirmatn,Tahoma,sans-serif;background:var(--bg);color:var(--text);margin:0;line-height:1.7}
+.wrap{max-width:1150px;margin:auto;padding:28px 20px}
+header{border-right:10px solid var(--ok);padding:4px 20px;margin-bottom:24px}
+header.bad{border-color:var(--bad)}header.warn{border-color:var(--warn)}
+h1{font-size:34px;font-weight:800;margin:0}
+header p{color:var(--mute);margin:4px 0 0}
+.levels{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+button,a,input{font:inherit;color:var(--text)}
+button,.act a{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:7px 14px;cursor:pointer;text-decoration:none}
+button:hover,.act a:hover{border-color:var(--mute)}
+:focus-visible{outline:2px solid var(--text);outline-offset:2px}
+button.on{background:var(--text);color:var(--bg)}
+input{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 16px}
+.layout{display:grid;grid-template-columns:230px 1fr;gap:24px;margin-top:20px;align-items:start}
+nav{display:flex;flex-direction:column;gap:6px;position:sticky;top:16px}
+nav button{display:flex;justify-content:space-between;gap:10px}
+nav i{font-style:normal;opacity:.7}
+h2{font-size:19px;margin:0 0 10px}
+section{margin-bottom:28px}
+.row{display:grid;grid-template-columns:70px minmax(0,1fr) auto;gap:14px;align-items:center;background:var(--panel);border-radius:10px;padding:12px 16px;margin-bottom:8px}
+.tag{text-align:center;border-radius:6px;font-size:13px;font-weight:800;color:var(--bg);background:var(--ok)}
+.bad .tag{background:var(--bad)}.warn .tag{background:var(--warn)}
+b,small,code{display:block;text-align:right;overflow-wrap:anywhere}
+small{color:var(--mute)}
+code{font-family:Consolas,monospace;font-size:12px;color:var(--mute)}
+.act{display:flex;flex-direction:column;gap:6px;text-align:center;font-size:13px}
+.hide{display:none}
+#empty{color:var(--mute)}
+@media(max-width:800px){.layout{grid-template-columns:1fr}nav{position:static;flex-direction:row;flex-wrap:wrap}.row{grid-template-columns:70px minmax(0,1fr)}.act{grid-column:1/-1;flex-direction:row}}
+</style></head><body><div class='wrap'>
+<header class='$state'><h1>$verdict</h1><p dir='ltr' style='text-align:right'>$info</p></header>
+<div class='levels'>
+<button class='on' data-level=''>همه</button>
+<button data-level='bad'>چیت: $bad</button>
+<button data-level='warn'>مشکوک: $warn</button>
+<button data-level='ok'>اوکی: $ok</button>
+</div>
+<input id='search' placeholder='جستجوی اسم یا مسیر فایل'>
+<div class='layout'>
+<nav><button class='on' data-cat=''><span>همه دسته‌ها</span><i>$($rows.Count)</i></button>
+$nav</nav>
+<main>
+$body
+<p id='empty' class='hide'>موردی با این فیلتر پیدا نشد.</p>
+</main></div></div>
 <script>
-const order={bad:0,warn:1,ok:2};
-const data=__DATA__.sort((a,b)=>order[a[0]]-order[b[0]]);
-const $=id=>document.getElementById(id);
-function pick(r,b){
-  document.querySelectorAll('.item').forEach(x=>x.classList.toggle('on',x===b));
-  $('name').textContent=r[1];$('why').textContent=r[2];$('path').textContent=r[3];
-  $('copy').textContent='کپی مسیر';
-}
-function show(level){
-  $('list').textContent='';
-  data.filter(r=>!level||r[0]===level).forEach((r,i)=>{
-    const b=document.createElement('button');
-    b.className='item '+r[0];
-    b.innerHTML='<span class="gem"></span><span class="text"><bdi></bdi><small></small></span>';
-    b.querySelector('bdi').textContent=r[1];
-    b.querySelector('small').textContent=r[3];
-    b.onclick=()=>pick(r,b);
-    $('list').append(b);
-    if(!i)pick(r,b);
+var level='', cat='';
+function all(s){return document.querySelectorAll(s)}
+var search=document.getElementById('search');
+function show(){
+  var q=search.value.toLowerCase(), total=0;
+  all('section').forEach(function(sec){
+    var n=0;
+    sec.querySelectorAll('.row').forEach(function(r){
+      var v=(!level||r.classList.contains(level))&&r.textContent.toLowerCase().indexOf(q)>-1;
+      r.classList.toggle('hide',!v); if(v)n++;
+    });
+    var on=n>0&&(!cat||sec.dataset.cat===cat);
+    sec.classList.toggle('hide',!on); if(on)total+=n;
   });
+  document.getElementById('empty').classList.toggle('hide',total>0);
 }
-[['','همه'],['bad','چیت'],['warn','مشکوک'],['ok','سالم']].forEach(([k,t],i)=>{
-  const b=document.createElement('button');
-  b.textContent=t+' ('+data.filter(r=>!k||r[0]===k).length+')';
-  if(!i)b.className='on';
-  b.onclick=()=>{[...$('tabs').children].forEach(x=>x.classList.toggle('on',x===b));['name','why','path'].forEach(x=>$(x).textContent='');show(k)};
-  $('tabs').append(b);
-});
-$('copy').onclick=()=>navigator.clipboard.writeText($('path').textContent).then(()=>$('copy').textContent='کپی شد');
-show('');
+function mark(list,el){list.forEach(function(x){x.classList.toggle('on',x===el)})}
+all('.levels button').forEach(function(b){b.onclick=function(){level=b.dataset.level;mark(all('.levels button'),b);show()}});
+all('nav button').forEach(function(b){b.onclick=function(){cat=b.dataset.cat;mark(all('nav button'),b);show()}});
+all('[data-cmd]').forEach(function(b){b.onclick=function(){
+  var t=b.dataset.cmd;
+  function done(){b.textContent='کپی شد (Win+R)'}
+  navigator.clipboard.writeText(t).then(done,function(){prompt('Win+R',t)});
+}});
+search.oninput=show;
+show();
+</script></body></html>
+"@ | Set-Content $out -Encoding UTF8
 
-// بافت خاک که خود صفحه می‌سازد (بدون عکس خارجی)
-const c=document.createElement('canvas');c.width=c.height=16;
-const g=c.getContext('2d'),dirt=['#866043','#79553a','#593d29','#966c4a','#6b4a32'];
-for(let x=0;x<16;x++)for(let y=0;y<16;y++){g.fillStyle=dirt[Math.random()*5|0];g.fillRect(x,y,1,1)}
-document.body.style.background=`linear-gradient(#0005,#0005),url(${c.toDataURL()}) 0 0/64px`;
-</script>
-</body>
-</html>
-'@
-$data = New-Object System.Collections.Generic.List[object]
-foreach ($row in $rows) {
-    $data.Add([string[]]@($row.Level, ($row.Item -split '\\')[-1], $row.Why, $row.Item))
-}
-$json = (ConvertTo-Json -InputObject $data.ToArray() -Depth 3 -Compress).Replace('<', '\u003c')
-$info = [Net.WebUtility]::HtmlEncode("$env:USERNAME / $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
-$report = Join-Path $env:TEMP "SS-Result-$([guid]::NewGuid().ToString('N')).html"
-$html = $template.Replace('__INFO__', $info).Replace('__DATA__', $json)
-[IO.File]::WriteAllText($report, $html, (New-Object Text.UTF8Encoding $true))
-Start-Process $report
+Write-Host "Done: CHEAT?=$bad  SUSPICIOUS=$warn  Time=$([int]$timer.Elapsed.TotalSeconds)s" -ForegroundColor Cyan
+Start-Process $out
 
-Write-Host "Report: $report" -ForegroundColor Cyan
-do {
-    $answer = Read-Host 'Delete the report completely from this PC? (Y/N)'
-} while ($answer -notin 'y', 'yes', 'n', 'no', 'اره', 'آره', 'نه')
-if ($answer -in 'y', 'yes', 'اره', 'آره') {
-    Remove-Item -LiteralPath $report -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $report) { Write-Host "Could not delete: $report" -ForegroundColor Red }
-    else { Write-Host 'Report deleted. Close the browser tab too.' -ForegroundColor Green }
-} else {
-    Write-Host "Report kept: $report" -ForegroundColor Yellow
+# با زدن شماره، Explorer باز می‌شود و همان فایل انتخاب می‌شود
+$found = @($rows | Where-Object { $_.Level -ne 'ok' -and $_.Item -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $_.Item) } | Sort-Object { $order[$_.Level] })
+if ($found.Count) {
+    Write-Host ''
+    for ($i = 0; $i -lt $found.Count; $i++) {
+        $color = if ($found[$i].Level -eq 'bad') { 'Red' } else { 'Yellow' }
+        Write-Host "[$($i + 1)] $($found[$i].Item)" -ForegroundColor $color
+    }
+    while ($true) {
+        $pick = Read-Host 'Number to open the file (Enter = exit)'
+        if (-not $pick) { break }
+        $n = 0
+        if ([int]::TryParse($pick, [ref]$n) -and $n -ge 1 -and $n -le $found.Count) {
+            Start-Process explorer.exe -ArgumentList "/select,`"$($found[$n - 1].Item)`""
+        }
+    }
 }
-Read-Host 'Enter = exit'
