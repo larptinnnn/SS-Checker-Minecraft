@@ -1,5 +1,6 @@
 # SS-Checker: فقط می‌خواند و نتیجه را به سایت می‌فرستد؛ چیزی را پاک، تغییر یا ذخیره نمی‌کند
 $site = 'https://l5977u5chl.apps.bot-hosting.cloud/'          # آدرس سایت خودت
+$Deep = $false   # $true = بررسی کامل همه کلاس‌ها (خیلی کندتر)
 $UploadKey = 'b0ee98506d9323add0524f0fb046eaa3'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Write-Host 'This checker scans your Minecraft folders, running Java, Recycle Bin and deleted-file history.' -ForegroundColor Cyan
@@ -18,7 +19,8 @@ function Add-Row($level, $section, $item, $why) {
     $added[$key] = $true
     $c = @{bad='Red'; warn='Yellow'; ok='Green'}[$level]
     $t = @{bad='CHEAT?'; warn='SUSPICIOUS'; ok='OK'}[$level]
-    Write-Host "Check $(("$item" -split '\\')[-1])  [$t]  ($section)" -ForegroundColor $c
+    # چاپ هزاران خط سالم اسکن را کند می‌کند
+    if ($level -ne 'ok') { Write-Host "Check $(("$item" -split '\\')[-1])  [$t]  ($section)" -ForegroundColor $c }
     $rows.Add([pscustomobject]@{Level=$level; Section=$section; Item="$item"; Why="$why"})
 }
 $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -29,13 +31,13 @@ $code = 'killaura|autocrystal|crystalaura|aimassist|triggerbot|autoclicker|selfd
 $latin = [Text.Encoding]::GetEncoding(28591)
 
 # محتوای داخل jar را می‌خواند، نه فقط اسم آن
-function Test-Jar($path) {
+function Test-Jar($path, [switch]$namesOnly) {
     $zip = $null
     try {
         $zip = [IO.Compression.ZipFile]::OpenRead($path)
         foreach ($e in $zip.Entries) {
             if ($e.FullName -match $code) { return "داخل jar: $($e.FullName)" }
-            if ($e.Name -like '*.class' -and $e.Length -lt 1MB) {
+            if (-not $namesOnly -and $e.Name -like '*.class' -and $e.Length -lt 1MB) {
                 $m = New-Object IO.MemoryStream
                 $st = $e.Open(); $st.CopyTo($m); $st.Dispose()
                 if ($latin.GetString($m.ToArray()) -match $code) { return "متن '$($Matches[0])' در $($e.FullName)" }
@@ -136,8 +138,11 @@ foreach ($file in $files) {
     $x = $file.Extension.ToLower()
     $section = if ($path -match '\\mods\\') { 'Mods' } else { 'Files' }
 
+    # پوشه‌های خود بازی (کتابخانه، جاوا، صدا و تصویر) سبک‌تر بررسی می‌شوند
+    $heavy = -not $Deep -and $path -match '\\(libraries|runtime|assets|processedMods|remappedJars)\\'
+
     # داده پنهان پشت فایل
-    Get-Item -LiteralPath $path -Stream * -Force -ErrorAction SilentlyContinue |
+    $(if (-not $heavy) { Get-Item -LiteralPath $path -Stream * -Force -ErrorAction SilentlyContinue }) |
     Where-Object { $_.Stream -notin ':$DATA', 'Zone.Identifier', 'SmartScreen' -and $_.Length -gt 1KB } |
     ForEach-Object {
         $level = if ($_.Stream -match $cheat) { 'bad' } else { 'warn' }
@@ -148,7 +153,7 @@ foreach ($file in $files) {
     $magic = ''
     if ($file.Length -gt 3) { $magic = Get-Magic $path }
     $hit = $null
-    if (-not $verified -and ($x -in '.jar', '.zip' -or $magic -ceq 'PK') -and $file.Length -lt 200MB) { $hit = Test-Jar $path }
+    if (-not $verified -and ($x -in '.jar', '.zip' -or $magic -ceq 'PK') -and $file.Length -lt 200MB) { $hit = Test-Jar $path -namesOnly:$heavy }
     $how = Test-Hidden $file
 
     if ($file.Name -match $cheat) { Add-Row 'bad' $section $path 'اسم چیت در نام فایل' }
