@@ -1,6 +1,12 @@
-# SS-Checker-Minecraft
+# SS-Checker Minecraft
 
-[فارسی](#فارسی) | [English](#english)
+A simple PowerShell tool for Minecraft screenshare (SS) checks. It scans the client and builds an HTML report.
+
+<div dir="rtl">
+
+ابزاری ساده با PowerShell برای چک کردن (SS) ماینکرفت. کلاینت را اسکن می‌کند و یک گزارش HTML می‌سازد.
+
+</div>
 
 ## Run / اجرا
 
@@ -11,54 +17,56 @@ $u = 'https://raw.githubusercontent.com/larptinnnn/SS-Checker-Minecraft/main/SS-
 (irm $u).TrimStart([char]0xFEFF) | iex
 ```
 
-## فارسی
+Press Enter to find the client folder automatically, or paste its path.
 
-ابزار بررسی چیت ماینکرفت برای استف سرور. اسکریپت فقط می‌خواند و چیزی را پاک یا تغییر نمی‌دهد و گزارشی روی سیستم ذخیره نمی‌کند.
+<div dir="rtl">
 
-### مراحل
+برای پیدا شدن خودکار پوشه کلاینت Enter بزنید، یا مسیر آن را وارد کنید.
 
-1. دستور بالا را اجرا کنید.
-2. برای موافقت با ارسال اطلاعات `YES` بنویسید.
-3. مسیر کلاینت را وارد کنید یا فقط Enter بزنید.
-4. آدرس `Result` را که در آخر نمایش داده می‌شود به استف بدهید.
+</div>
 
-### چه چیزهایی بررسی می‌شود
+## Features
 
-- همه فایل‌های پوشه کلاینت ماینکرفت
-- بازی در حال اجرا (Java)
-- سطل زباله
-- فایل‌های پاک‌شده یا تغییرنام‌داده‌شده (فقط با دسترسی ادمین)
+- Checks file names and `.jar` contents for known cheats
+- Verifies mods with Modrinth
+- Finds hidden files, hidden data (ADS) and fake extensions
+- Checks the running game (javaagent and loaded DLLs)
+- Checks the Recycle Bin, and deleted or renamed files (needs admin)
 
-### حریم خصوصی
+<div dir="rtl">
 
-اسم و مسیر کامل فایل‌ها (شامل نام کاربری ویندوز) به سایت SS ارسال و **۲۴ ساعت** نگه داشته می‌شود. دیدن نتیجه کد می‌خواهد. برای تطبیق مادها، Hash فایل‌های jar و zip به Modrinth فرستاده می‌شود.
+## امکانات
 
-مورد «مشکوک» به معنی چیت بودن نیست و باید دستی بررسی شود.
+- بررسی اسم فایل‌ها و محتوای `.jar` برای چیت‌های شناخته‌شده
+- تأیید مادها با Modrinth
+- پیدا کردن فایل‌های مخفی، داده پنهان (ADS) و پسوند قلابی
+- بررسی بازی در حال اجرا (javaagent و DLLهای لودشده)
+- بررسی سطل زباله و فایل‌های پاک‌شده یا تغییرنام‌داده‌شده (نیاز به ادمین)
 
-## English
+</div>
 
-A Minecraft cheat checking tool for server staff. The script only reads; it does not delete or change anything, and it saves no report on your PC.
+## Report / گزارش
 
-### Steps
+The report is saved to the Desktop as `SS-Report.html` (in Persian).
 
-1. Run the command above.
-2. Type `YES` to agree to the upload.
-3. Enter your client folder path, or press Enter for auto-detect.
-4. Give the `Result` link shown at the end to the staff member.
+<div dir="rtl">
 
-### What is checked
+گزارش با نام `SS-Report.html` روی دسکتاپ ذخیره می‌شود.
 
-- Every file in your Minecraft client folders
-- The running game (Java)
-- Recycle Bin
-- Deleted or renamed files (administrator only)
+</div>
 
-### Privacy
+## Notes
 
-File names and full paths (including your Windows user name) are uploaded to the SS website and kept for **24 hours**. Viewing a result requires a code. Hashes of jar and zip files are sent to Modrinth to identify known mods.
+- It does not delete or change your files.
+- Only file hashes (SHA1) of `.jar` and `.zip` files are sent to Modrinth.
+- A flagged item is not proof of cheating. Always check it yourself.
 
-A “suspicious” entry does not mean cheating; check it manually.
+<div dir="rtl">
 
----
+## نکته‌ها
 
-Created by Larptin · Copyright © 2026
+- هیچ فایلی را پاک یا تغییر نمی‌دهد.
+- فقط Hash (SHA1) فایل‌های `.jar` و `.zip` برای Modrinth فرستاده می‌شود.
+- علامت خوردن یک مورد دلیل قطعی چیت نیست؛ خودتان هم بررسی کنید.
+
+</div>
