@@ -1,10 +1,8 @@
-# SS-Checker: فقط می‌خواند و نتیجه را به سایت می‌فرستد؛ چیزی را پاک، تغییر یا ذخیره نمی‌کند
-$site = 'https://l5977u5chl.apps.bot-hosting.cloud/'          # آدرس سایت خودت
+# SS-Checker: فقط می‌خواند و گزارش را روی همین سیستم می‌سازد؛ فقط همان گزارش را (با تأیید خودت) پاک می‌کند
 $Deep = $false   # $true = بررسی کامل همه کلاس‌ها (خیلی کندتر)
-$UploadKey = 'b0ee98506d9323add0524f0fb046eaa3'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Write-Host 'This checker scans your Minecraft folders, running Java, Recycle Bin and deleted-file history.' -ForegroundColor Cyan
-Write-Host "File names and full paths (including your Windows user name) will be SENT to $site and kept 24 hours." -ForegroundColor Cyan
+Write-Host 'The report is saved on THIS computer only. Only file hashes (no names or paths) are sent to api.modrinth.com.' -ForegroundColor Cyan
 if ((Read-Host 'Type YES to agree') -ne 'YES') { return }
 
 $cheat = 'wurst|meteor-client|meteorclient|liquidbounce|aristois|vape(lite|v4|client)?\b|prestige|krypton|doomsday|killaura|aimassist|autoclick|auto-click|triggerbot|autocrystal|xray|x-ray|injector'
@@ -345,19 +343,120 @@ if ($admin) {
 
 Write-Host "Scan time: $([int]$timer.Elapsed.TotalSeconds) s" -ForegroundColor Cyan
 
-# ---------- ارسال نتیجه (روی این سیستم چیزی ذخیره نمی‌شود) ----------
-$send = @($rows | ForEach-Object {
-    @{ level = $_.Level; name = ($_.Item -split '\\')[-1]; why = $_.Why; path = $_.Item }
-})
-$bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json @{ rows = $send } -Depth 4 -Compress))
+# ---------- ساخت گزارش روی همین سیستم (چیزی به سایت فرستاده نمی‌شود) ----------
+$template = @'
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>نتیجه بررسی SS</title>
+<link href="https://fonts.googleapis.com/css2?family=Handjet:wght@500;700&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font:500 21px/1.35 Handjet,Tahoma,monospace;color:#2b2b2b;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;background:#4a3322;image-rendering:pixelated}
+.panel{width:min(940px,100%);background:#c6c6c6;border:4px solid #000;box-shadow:inset 4px 4px #fff,inset -4px -4px #555,0 14px 0 #0006;padding:16px}
+header{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+h1{font-size:32px}h2{font-size:28px;overflow-wrap:anywhere;margin-bottom:12px}
+.main{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+.sunk{background:#8b8b8b;border:3px solid;border-color:#373737 #fff #fff #373737}
+.list{height:360px;overflow:auto;padding:3px;scrollbar-color:#c6c6c6 #555}
+button{font:inherit;cursor:pointer;background:#6f6f6f;color:#fff;text-shadow:2px 2px #222;border:3px solid;border-color:#aaa #333 #333 #aaa}
+button:hover{background:#7b86b8}
+button.on{background:#565f93;border-color:#fff}
+button:focus-visible{outline:3px solid #ffff55}
+.item{display:flex;align-items:center;gap:8px;width:100%;padding:8px;text-align:right}
+.item .text{flex:1;min-width:0;direction:ltr;text-align:right}
+.item small{display:block;font:14px/1.4 Consolas,monospace;color:#eee;text-shadow:1px 1px #222;overflow-wrap:anywhere}
+.gem{width:16px;height:16px;flex:none;border:3px solid #000;background:#ff4b4b}
+.warn .gem{background:#ffcf33}.ok .gem{background:#4be06a}
+.info{padding:12px;color:#fff;text-shadow:2px 2px #222}
+.path{direction:ltr;text-align:left;overflow-wrap:anywhere;color:#eee;margin:6px 0}
+.copy{padding:6px 18px;margin-top:10px}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin-top:14px}
+.tabs button{padding:10px 16px;flex:1}
+@media(max-width:700px){.main{grid-template-columns:1fr}.list{height:220px}}
+footer{margin-top:28px;font-size:17px;text-align:center;color:#fff;text-shadow:2px 2px #000}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main class="panel">
+  <header><h1>نتیجه بررسی</h1><bdi>__INFO__</bdi></header>
+  <div class="main">
+    <div class="list sunk" id="list"></div>
+    <section aria-live="polite">
+      <h2 id="name" dir="auto"></h2>
+      <div class="info sunk">
+        <div id="why"></div><div class="path" id="path"></div>
+        <button class="copy" id="copy">کپی مسیر</button>
+      </div>
+    </section>
+  </div>
+  <nav class="tabs" id="tabs"></nav>
+</main>
+<footer dir="ltr">Created By Larptin<br>Copyright © 2026</footer>
+<script>
+const order={bad:0,warn:1,ok:2};
+const data=__DATA__.sort((a,b)=>order[a[0]]-order[b[0]]);
+const $=id=>document.getElementById(id);
+function pick(r,b){
+  document.querySelectorAll('.item').forEach(x=>x.classList.toggle('on',x===b));
+  $('name').textContent=r[1];$('why').textContent=r[2];$('path').textContent=r[3];
+  $('copy').textContent='کپی مسیر';
+}
+function show(level){
+  $('list').textContent='';
+  data.filter(r=>!level||r[0]===level).forEach((r,i)=>{
+    const b=document.createElement('button');
+    b.className='item '+r[0];
+    b.innerHTML='<span class="gem"></span><span class="text"><bdi></bdi><small></small></span>';
+    b.querySelector('bdi').textContent=r[1];
+    b.querySelector('small').textContent=r[3];
+    b.onclick=()=>pick(r,b);
+    $('list').append(b);
+    if(!i)pick(r,b);
+  });
+}
+[['','همه'],['bad','چیت'],['warn','مشکوک'],['ok','سالم']].forEach(([k,t],i)=>{
+  const b=document.createElement('button');
+  b.textContent=t+' ('+data.filter(r=>!k||r[0]===k).length+')';
+  if(!i)b.className='on';
+  b.onclick=()=>{[...$('tabs').children].forEach(x=>x.classList.toggle('on',x===b));['name','why','path'].forEach(x=>$(x).textContent='');show(k)};
+  $('tabs').append(b);
+});
+$('copy').onclick=()=>navigator.clipboard.writeText($('path').textContent).then(()=>$('copy').textContent='کپی شد');
+show('');
+
+// بافت خاک که خود صفحه می‌سازد (بدون عکس خارجی)
+const c=document.createElement('canvas');c.width=c.height=16;
+const g=c.getContext('2d'),dirt=['#866043','#79553a','#593d29','#966c4a','#6b4a32'];
+for(let x=0;x<16;x++)for(let y=0;y<16;y++){g.fillStyle=dirt[Math.random()*5|0];g.fillRect(x,y,1,1)}
+document.body.style.background=`linear-gradient(#0005,#0005),url(${c.toDataURL()}) 0 0/64px`;
+</script>
+</body>
+</html>
+'@
+$data = New-Object System.Collections.Generic.List[object]
+foreach ($row in $rows) {
+    $data.Add([string[]]@($row.Level, ($row.Item -split '\\')[-1], $row.Why, $row.Item))
+}
+$json = (ConvertTo-Json -InputObject $data.ToArray() -Depth 3 -Compress).Replace('<', '\u003c')
+$info = [Net.WebUtility]::HtmlEncode("$env:USERNAME / $(Get-Date -Format 'yyyy-MM-dd HH:mm')")
+$report = Join-Path $env:TEMP "SS-Result-$([guid]::NewGuid().ToString('N')).html"
+$html = $template.Replace('__INFO__', $info).Replace('__DATA__', $json)
+[IO.File]::WriteAllText($report, $html, (New-Object Text.UTF8Encoding $true))
+Start-Process $report
+
+Write-Host "Report: $report" -ForegroundColor Cyan
 do {
-    $retry = $false
-    try {
-        $answer = Invoke-RestMethod -Method Post -Uri "$($site.TrimEnd('/'))/api/upload" -Headers @{ 'X-Upload-Key' = $UploadKey } -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 60
-        Write-Host "Result: $($site.TrimEnd('/'))$($answer.path)" -ForegroundColor Cyan
-    } catch {
-        Write-Host "Send failed: $($_.Exception.Message)" -ForegroundColor Red
-        $retry = (Read-Host 'Type R to retry') -eq 'R'
-    }
-} while ($retry)
+    $answer = Read-Host 'Delete the report completely from this PC? (Y/N)'
+} while ($answer -notin 'y', 'yes', 'n', 'no', 'اره', 'آره', 'نه')
+if ($answer -in 'y', 'yes', 'اره', 'آره') {
+    Remove-Item -LiteralPath $report -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $report) { Write-Host "Could not delete: $report" -ForegroundColor Red }
+    else { Write-Host 'Report deleted. Close the browser tab too.' -ForegroundColor Green }
+} else {
+    Write-Host "Report kept: $report" -ForegroundColor Yellow
+}
 Read-Host 'Enter = exit'
