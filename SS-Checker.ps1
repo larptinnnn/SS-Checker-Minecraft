@@ -25,45 +25,169 @@ function Add-Row($level, $section, $item, $why) {
 }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $code = 'killaura|autocrystal|crystalaura|aimassist|triggerbot|autoclicker|selfdestruct|wurstclient|meteordevelopment|liquidbounce'
-$latin = [Text.Encoding]::GetEncoding(28591)
 
-# محتوای داخل jar را می‌خواند، نه فقط اسم آن
-function Test-Jar($path, [switch]$namesOnly) {
-    $zip = $null
-    try {
-        $zip = [IO.Compression.ZipFile]::OpenRead($path)
-        foreach ($e in $zip.Entries) {
-            if ($e.FullName -match $code) { return "داخل jar: $($e.FullName)" }
-            if (-not $namesOnly -and $e.Name -like '*.class' -and $e.Length -lt 1MB) {
-                $m = New-Object IO.MemoryStream
-                $st = $e.Open(); $st.CopyTo($m); $st.Dispose()
-                if ($latin.GetString($m.ToArray()) -match $code) { return "متن '$($Matches[0])' در $($e.FullName)" }
+# ---------- موتور اسکن چندهسته‌ای (C#) ----------
+$cs = @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+
+public class ScanResult {
+    public string Magic = "";
+    public string Hit;
+    public string Word;
+    public List<string> Streams = new List<string>();
+    public List<long> Sizes = new List<long>();
+}
+
+public static class FastScan {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct StreamData {
+        public long Size;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 296)] public string Name;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindFirstStreamW(string path, int level, out StreamData data, int flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern bool FindNextStreamW(IntPtr handle, out StreamData data);
+    [DllImport("kernel32.dll")]
+    static extern bool FindClose(IntPtr handle);
+
+    static readonly Encoding Latin = Encoding.GetEncoding(28591);
+
+    static FileStream Open(string p) {
+        return new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+    }
+
+    static ParallelOptions Options() {
+        ParallelOptions o = new ParallelOptions();
+        o.MaxDegreeOfParallelism = Math.Max(2, Math.Min(8, Environment.ProcessorCount));
+        return o;
+    }
+
+    public static string[] Hashes(string[] paths) {
+        string[] result = new string[paths.Length];
+        Parallel.For(0, paths.Length, Options(), i => {
+            try {
+                using (FileStream fs = Open(paths[i]))
+                using (SHA1 sha = SHA1.Create())
+                    result[i] = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+            } catch { }
+        });
+        return result;
+    }
+
+    static void ReadStreams(string path, ScanResult r) {
+        try {
+            string p = path.StartsWith("\\\\") ? path : "\\\\?\\" + path;
+            StreamData d;
+            IntPtr h = FindFirstStreamW(p, 0, out d, 0);
+            if (h == new IntPtr(-1)) return;
+            try {
+                do {
+                    int end = d.Name.LastIndexOf(':');
+                    if (end <= 1) continue;
+                    string name = d.Name.Substring(1, end - 1);
+                    if (d.Size > 1024 && !name.Equals("Zone.Identifier", StringComparison.OrdinalIgnoreCase)
+                        && !name.Equals("SmartScreen", StringComparison.OrdinalIgnoreCase)) {
+                        r.Streams.Add(name); r.Sizes.Add(d.Size);
+                    }
+                } while (FindNextStreamW(h, out d));
+            } finally { FindClose(h); }
+        } catch { }
+    }
+
+    static string Jar(string path, Regex code, bool namesOnly) {
+        try {
+            using (FileStream fs = Open(path))
+            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read)) {
+                foreach (ZipArchiveEntry e in zip.Entries)
+                    if (code.IsMatch(e.FullName)) return "داخل jar: " + e.FullName;
+                if (namesOnly) return null;
+                foreach (ZipArchiveEntry e in zip.Entries) {
+                    if (!e.Name.EndsWith(".class", StringComparison.OrdinalIgnoreCase) || e.Length >= 1048576) continue;
+                    using (Stream s = e.Open())
+                    using (MemoryStream m = new MemoryStream((int)e.Length)) {
+                        s.CopyTo(m);
+                        Match x = code.Match(Latin.GetString(m.GetBuffer(), 0, (int)m.Length));
+                        if (x.Success) return "متن '" + x.Value + "' در " + e.FullName;
+                    }
+                }
             }
-        }
-    } catch { return 'ERROR' } finally { if ($zip) { $zip.Dispose() } }
-}
+        } catch { return "ERROR"; }
+        return null;
+    }
 
-# دو بایت اول فایل (برای تشخیص پسوند قلابی)
-function Get-Magic($path) {
-    try {
-        $st = [IO.File]::OpenRead($path)
-        $b = New-Object byte[] 2
-        $null = $st.Read($b, 0, 2); $st.Dispose()
-        return $latin.GetString($b)
-    } catch { return '' }
-}
+    static string Text(string path, Regex code) {
+        try {
+            using (FileStream fs = Open(path)) {
+                Stream s = fs;
+                if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)) s = new GZipStream(fs, CompressionMode.Decompress);
+                using (StreamReader reader = new StreamReader(s)) {
+                    string line;
+                    while ((line = reader.ReadLine()) != null) {
+                        Match x = code.Match(line);
+                        if (x.Success) return x.Value;
+                    }
+                }
+            }
+        } catch { }
+        return null;
+    }
 
-# آیا خود فایل یا یکی از پوشه‌های بالای آن مخفی است؟
+    public static ScanResult[] Scan(string[] paths, long[] sizes, bool[] heavy, bool[] verified, string pattern) {
+        Regex code = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        Regex textFile = new Regex(@"\.(log|log\.gz|txt|json|cfg|toml|properties)$", RegexOptions.IgnoreCase);
+        ScanResult[] result = new ScanResult[paths.Length];
+        Parallel.For(0, paths.Length, Options(), i => {
+            ScanResult r = new ScanResult();
+            result[i] = r;
+            string p = paths[i];
+            if (!heavy[i]) ReadStreams(p, r);
+            if (sizes[i] > 3) {
+                try {
+                    using (FileStream fs = Open(p)) {
+                        byte[] b = new byte[2];
+                        fs.Read(b, 0, 2);
+                        r.Magic = Latin.GetString(b);
+                    }
+                } catch { }
+            }
+            string ext = Path.GetExtension(p).ToLowerInvariant();
+            if (!verified[i] && (ext == ".jar" || ext == ".zip" || r.Magic == "PK") && sizes[i] < 209715200)
+                r.Hit = Jar(p, code, heavy[i]);
+            // کتابخانه‌ها و فایل‌های صدا/تصویر بازی متن لاگ ندارند
+            if (!heavy[i] && sizes[i] < 5242880 && textFile.IsMatch(p)) r.Word = Text(p, code);
+        });
+        return result;
+    }
+}
+'@
+if ($PSVersionTable.PSEdition -eq 'Core') { Add-Type -TypeDefinition $cs }
+else { Add-Type -TypeDefinition $cs -ReferencedAssemblies 'System.IO.Compression' }
+
+# مخفی بودن هر پوشه فقط یک بار حساب می‌شود
+$dirCache = @{}
+function Get-HiddenDir($dir) {
+    if (-not $dir -or -not $dir.Parent) { return '' }
+    $k = $dir.FullName
+    if (-not $dirCache.ContainsKey($k)) {
+        $dirCache[$k] = if ($dir.Name -notin 'AppData', 'ProgramData' -and ($dir.Attributes -band [IO.FileAttributes]::Hidden)) { "داخل پوشه مخفی: $($dir.Name)" }
+                        else { Get-HiddenDir $dir.Parent }
+    }
+    return $dirCache[$k]
+}
 function Test-Hidden($file) {
     if ($file.Attributes -band [IO.FileAttributes]'Hidden, System') { return 'خود فایل مخفی است' }
-    $d = $file.Directory
-    while ($d -and $d.Parent) {
-        if ($d.Name -notin 'AppData', 'ProgramData' -and ($d.Attributes -band [IO.FileAttributes]::Hidden)) { return "داخل پوشه مخفی: $($d.Name)" }
-        $d = $d.Parent
-    }
+    return Get-HiddenDir $file.Directory
 }
 
 # ---------- پیدا کردن پوشه کلاینت ----------
@@ -98,15 +222,28 @@ if (-not $clients.Count) {
 }
 $clients | ForEach-Object { Write-Host "Client folder: $_" -ForegroundColor Cyan }
 
+# خواندن تاریخچه حذف از همین الان و همزمان با اسکن شروع می‌شود
+$usn = $null
+if ($admin) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = "/c fsutil usn readjournal $env:SystemDrive csv | findstr /i /c:.jar /c:.ahk /c:.dll /c:.exe /c:.lua /c:0x00001000 /c:0x00002000"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    $usn = $proc.StandardOutput.ReadToEndAsync()
+}
+
 # همه فایل‌ها، بدون محدودیت عمق و پسوند
 $files = @(Get-ChildItem -LiteralPath $clients -Recurse -Force -File -ErrorAction SilentlyContinue)
 Write-Host "Total files: $($files.Count)" -ForegroundColor Cyan
 
 Write-Host 'Modrinth...'
 $hash = @{}
-$files | Where-Object { $_.Extension -in '.jar', '.zip' } | ForEach-Object {
-    $h = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA1 -ErrorAction SilentlyContinue
-    if ($h) { $hash[$_.FullName] = $h.Hash.ToLower() }
+$jars = @($files | Where-Object { $_.Extension -in '.jar', '.zip' } | ForEach-Object { $_.FullName })
+if ($jars.Count) {
+    $h = [FastScan]::Hashes([string[]]$jars)
+    for ($n = 0; $n -lt $jars.Count; $n++) { if ($h[$n]) { $hash[$jars[$n]] = $h[$n] } }
 }
 $known = $null
 if ($hash.Count) {
@@ -117,59 +254,41 @@ if ($hash.Count) {
     } catch { Add-Row 'warn' 'Modrinth' 'بررسی Hash انجام نشد' 'اتصال برقرار نشد' }
 }
 
-# متن لاگ‌ها و کانفیگ‌ها (فایل gz هم باز می‌شود)
-function Test-Text($path) {
-    $fs = $null
-    try {
-        $fs = New-Object IO.FileStream($path, 'Open', 'Read', 'ReadWrite')
-        $src = $fs
-        if ($path -like '*.gz') { $src = New-Object IO.Compression.GZipStream($fs, [IO.Compression.CompressionMode]::Decompress) }
-        $reader = New-Object IO.StreamReader($src)
-        if ($reader.ReadToEnd() -match $code) { return $Matches[0] }
-    } catch {} finally { if ($fs) { $fs.Dispose() } }
-}
-
-Write-Host 'Scanning all files (this can take a few minutes)...'
-$i = 0
-foreach ($file in $files) {
-    $i++
-    if ($i % 100 -eq 0) { Write-Progress -Activity 'Scanning' -Status "$i / $($files.Count)" -PercentComplete ($i * 100 / $files.Count) }
-    $path = $file.FullName
-    $x = $file.Extension.ToLower()
-    $section = if ($path -match '\\mods\\') { 'Mods' } else { 'Files' }
-
+Write-Host 'Scanning all files...'
+$batch = 300
+for ($start = 0; $start -lt $files.Count; $start += $batch) {
+    Write-Progress -Activity 'Scanning' -Status "$start / $($files.Count)" -PercentComplete ($start * 100 / $files.Count)
+    $part = @($files[$start..([Math]::Min($start + $batch, $files.Count) - 1)])
+    $paths = [string[]]@($part | ForEach-Object { $_.FullName })
+    $sizes = [long[]]@($part | ForEach-Object { $_.Length })
     # پوشه‌های خود بازی (کتابخانه، جاوا، صدا و تصویر) سبک‌تر بررسی می‌شوند
-    $heavy = -not $Deep -and $path -match '\\(libraries|runtime|assets|processedMods|remappedJars)\\'
+    $light = [bool[]]@($paths | ForEach-Object { -not $Deep -and $_ -match '\\(libraries|runtime|assets|processedMods|remappedJars)\\' })
+    $ok = [bool[]]@($paths | ForEach-Object { [bool]($known -and $hash[$_] -and $known.PSObject.Properties[$hash[$_]]) })
+    $results = [FastScan]::Scan($paths, $sizes, $light, $ok, $code)
 
-    # داده پنهان پشت فایل
-    $(if (-not $heavy) { Get-Item -LiteralPath $path -Stream * -Force -ErrorAction SilentlyContinue }) |
-    Where-Object { $_.Stream -notin ':$DATA', 'Zone.Identifier', 'SmartScreen' -and $_.Length -gt 1KB } |
-    ForEach-Object {
-        $level = if ($_.Stream -match $cheat) { 'bad' } else { 'warn' }
-        Add-Row $level 'ADS' $path "داده پنهان: $($_.Stream) ($([int]($_.Length/1KB)) KB)"
-    }
+    for ($n = 0; $n -lt $part.Count; $n++) {
+        $file = $part[$n]; $r = $results[$n]; $path = $paths[$n]
+        $x = $file.Extension.ToLower()
+        $section = if ($path -match '\\mods\\') { 'Mods' } else { 'Files' }
 
-    $verified = $known -and $hash[$path] -and $known.PSObject.Properties[$hash[$path]]
-    $magic = ''
-    if ($file.Length -gt 3) { $magic = Get-Magic $path }
-    $hit = $null
-    if (-not $verified -and ($x -in '.jar', '.zip' -or $magic -ceq 'PK') -and $file.Length -lt 200MB) { $hit = Test-Jar $path -namesOnly:$heavy }
-    $how = Test-Hidden $file
+        # داده پنهان پشت فایل
+        for ($s = 0; $s -lt $r.Streams.Count; $s++) {
+            $level = if ($r.Streams[$s] -match $cheat) { 'bad' } else { 'warn' }
+            Add-Row $level 'ADS' $path "داده پنهان: $($r.Streams[$s]) ($([int]($r.Sizes[$s]/1KB)) KB)"
+        }
 
-    if ($file.Name -match $cheat) { Add-Row 'bad' $section $path 'اسم چیت در نام فایل' }
-    elseif ($hit -and $hit -ne 'ERROR') { Add-Row 'bad' $section $path $hit }
-    elseif ($magic -ceq 'MZ' -and $x -notin '.exe', '.dll', '.node', '.pyd') { Add-Row 'warn' 'Fake extension' $path 'در اصل exe یا dll است' }
-    elseif ($x -eq '.ahk') { Add-Row 'warn' $section $path 'اسکریپت AutoHotkey' }
-    elseif ($how) { Add-Row 'warn' 'Hidden' $path $how }
-    elseif ($hit -eq 'ERROR' -and $x -eq '.jar') { Add-Row 'warn' $section $path 'jar باز نشد' }
-    else {
-        $word = $null
-        if ($path -match '\.(log|log\.gz|txt|json|cfg|toml|properties)$' -and $file.Length -lt 5MB) { $word = Test-Text $path }
-        if ($word) { Add-Row 'warn' 'Logs' $path "کلمه '$word' داخل متن (ممکن است فقط چت باشد)" }
-        elseif ($verified) { Add-Row 'ok' $section $path 'فایل اصلی ثبت‌شده در Modrinth' }
+        $how = Test-Hidden $file
+        if ($file.Name -match $cheat) { Add-Row 'bad' $section $path 'اسم چیت در نام فایل' }
+        elseif ($r.Hit -and $r.Hit -ne 'ERROR') { Add-Row 'bad' $section $path $r.Hit }
+        elseif ($r.Magic -ceq 'MZ' -and $x -notin '.exe', '.dll', '.node', '.pyd') { Add-Row 'warn' 'Fake extension' $path 'در اصل exe یا dll است' }
+        elseif ($x -eq '.ahk') { Add-Row 'warn' $section $path 'اسکریپت AutoHotkey' }
+        elseif ($how) { Add-Row 'warn' 'Hidden' $path $how }
+        elseif ($r.Hit -eq 'ERROR' -and $x -eq '.jar') { Add-Row 'warn' $section $path 'jar باز نشد' }
+        elseif ($r.Word) { Add-Row 'warn' 'Logs' $path "کلمه '$($r.Word)' داخل متن (ممکن است فقط چت باشد)" }
+        elseif ($ok[$n]) { Add-Row 'ok' $section $path 'فایل اصلی ثبت‌شده در Modrinth' }
         elseif ($section -eq 'Mods' -and $x -eq '.jar') { Add-Row 'warn' 'Mods' $path 'در Modrinth پیدا نشد (ناشناس)' }
+        # فقط فایل‌های اجرایی سالم فرستاده می‌شوند، نه هزاران صدا و عکس
         elseif ($x -in '.jar', '.zip', '.exe', '.dll') { Add-Row 'ok' $section $path 'مورد مشکوکی پیدا نشد' }
-        else { Add-Row 'ok' $section $path 'مورد مشکوکی پیدا نشد' }
     }
 }
 Write-Progress -Activity 'Scanning' -Completed
@@ -200,7 +319,7 @@ if ($admin) {
     $head = 'Usn','Name','Len','ReasonNo','Reason','Time','AttrNo','Attr','FileId'
     $old = @{}; $seen = @{}
     $interest = '\.(jar|ahk)$'
-    cmd /c "fsutil usn readjournal $env:SystemDrive csv | findstr /i /c:.jar /c:.ahk /c:.dll /c:.exe /c:.lua /c:0x00001000 /c:0x00002000" |
+    $usn.Result -split "`r?`n" |
     Where-Object { $_ -match '^\d+,' } | ConvertFrom-Csv -Header $head | ForEach-Object {
         $r = [Convert]::ToInt64($_.ReasonNo, 16)
         if ($r -band 0x1000) { $old[$_.FileId] = $_.Name; return }
@@ -223,6 +342,8 @@ if ($admin) {
 } else {
     Add-Row 'warn' 'Deleted / Renamed' 'بررسی نشد' 'PowerShell را Run as administrator کنید'
 }
+
+Write-Host "Scan time: $([int]$timer.Elapsed.TotalSeconds) s" -ForegroundColor Cyan
 
 # ---------- ارسال نتیجه (روی این سیستم چیزی ذخیره نمی‌شود) ----------
 $send = @($rows | ForEach-Object {
