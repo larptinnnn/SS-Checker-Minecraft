@@ -57,116 +57,110 @@ function Test-Hidden($file) {
     }
 }
 
-$mc = Join-Path $env:APPDATA '.minecraft'
-
-Write-Host 'Hidden files...'
-$roots = @(@{Path=$env:USERPROFILE; Depth=6})
-$roots += Get-ChildItem "$env:SystemDrive\" -Directory -Force -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notmatch '^(Windows|Program Files|Program Files \(x86\)|ProgramData|Users|\$Recycle\.Bin|System Volume Information|Recovery)$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
-    ForEach-Object { @{Path=$_.FullName; Depth=4} }
-$roots += [IO.DriveInfo]::GetDrives() |
-    Where-Object { $_.IsReady -and $_.DriveType -in 'Fixed', 'Removable' -and $_.Name -ne "$env:SystemDrive\" } |
-    ForEach-Object { @{Path=$_.Name; Depth=4} }
-
-foreach ($root in $roots) {
-    Get-ChildItem -LiteralPath $root.Path -Recurse -Depth $root.Depth -Force -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Extension -match '\.(jar|dll|exe|ahk|lua|py|bat|cmd|ps1|zip|png|jpe?g|gif|txt|log|cfg|dat|mp3|mp4|pdf)$' -and $_.FullName -notmatch $other -and $_.FullName -notmatch '\\(Packages|INetCache|\$Recycle\.Bin|libraries)\\' } |
-    ForEach-Object {
-        $file = $_
-        $how = Test-Hidden $file
-        if (-not $how) { return }
-        $inUser = $file.FullName -match '\\(Downloads|Desktop|Documents|\.minecraft)\\'
-        $magic = ''
-        if ($file.Extension -notmatch $ext -and $file.Length -gt 3 -and $file.Length -lt 50MB) { $magic = Get-Magic $file.FullName }
-        $hit = $null
-        if (($file.Extension -eq '.jar' -or $magic -ceq 'PK') -and $file.Length -lt 50MB) { $hit = Test-Jar $file.FullName }
-        if ($file.Name -match $cheat) { Add-Row 'bad' 'Hidden' $file.FullName "اسم چیت | $how" }
-        elseif ($hit -and $hit -ne 'ERROR') { Add-Row 'bad' 'Hidden' $file.FullName "$hit | $how" }
-        elseif ($magic -ceq 'MZ') { Add-Row 'warn' 'Hidden' $file.FullName "در اصل exe یا dll است | $how" }
-        elseif ($file.Extension -match '^\.(jar|ahk)$' -or ($inUser -and $file.Extension -match '^\.(dll|exe|lua|py|bat|cmd|ps1)$')) {
-            Add-Row 'warn' 'Hidden' $file.FullName $how
-        }
-    }
+# ---------- پیدا کردن پوشه کلاینت ----------
+$candidates = @(
+    "$env:APPDATA\.minecraft"
+    "$env:APPDATA\.tlauncher"
+    "$env:USERPROFILE\.lunarclient"
+    "$env:APPDATA\.feather"
+    "$env:APPDATA\Badlion Client"
+    "$env:APPDATA\PrismLauncher"
+    "$env:APPDATA\MultiMC"
+    "$env:APPDATA\ModrinthApp"
+    "$env:APPDATA\com.modrinth.theseus"
+    "$env:USERPROFILE\curseforge\minecraft"
+)
+# مسیر بازی در حال اجرا (اگر پوشه جای دیگری باشد)
+Get-CimInstance Win32_Process -Filter "Name='javaw.exe' OR Name='java.exe'" | ForEach-Object {
+    if ($_.CommandLine -match '--gameDir\s+(?:"([^"]+)"|(\S+))') { $candidates += "$($Matches[1])$($Matches[2])" }
 }
+$manual = Read-Host 'Client folder path (Enter = auto)'
+if ($manual) { $candidates = @($manual.Trim().Trim('"')) }
 
-# فایلی که پشت یک فایل دیگر قایم شده (Alternate Data Stream)
-Get-ChildItem "$env:USERPROFILE\Downloads", ([Environment]::GetFolderPath('Desktop')), $mc -Recurse -Depth 3 -Force -File -ErrorAction SilentlyContinue |
-ForEach-Object {
-    $file = $_
-    Get-Item -LiteralPath $file.FullName -Stream * -Force -ErrorAction SilentlyContinue |
-    Where-Object { $_.Stream -notin ':$DATA', 'Zone.Identifier', 'SmartScreen' -and $_.Length -gt 1KB } |
-    ForEach-Object {
-        $level = if ($_.Stream -match $cheat) { 'bad' } else { 'warn' }
-        Add-Row $level 'ADS' $file.FullName "داده پنهان: $($_.Stream) ($([int]($_.Length/1KB)) KB)"
-    }
+$clients = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
+    ForEach-Object { (Get-Item -LiteralPath $_ -Force).FullName.TrimEnd('\') } | Sort-Object -Unique)
+# پوشه‌ای که داخل پوشه دیگری از همین لیست است دوباره اسکن نمی‌شود
+$clients = @($clients | Where-Object { $c = $_; -not ($clients | Where-Object { $c.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }) })
+
+if (-not $clients.Count) {
+    Write-Host 'Minecraft client folder not found!' -ForegroundColor Red
+    Read-Host 'Enter = exit'
+    return
 }
+$clients | ForEach-Object { Write-Host "Client folder: $_" -ForegroundColor Cyan }
 
-Write-Host 'Mods...'
-$mods = @(Get-ChildItem "$mc\mods","$mc\versions" -Recurse -Force -File -Filter *.jar -ErrorAction SilentlyContinue)
+# همه فایل‌ها، بدون محدودیت عمق و پسوند
+$files = @(Get-ChildItem -LiteralPath $clients -Recurse -Force -File -ErrorAction SilentlyContinue)
+Write-Host "Total files: $($files.Count)" -ForegroundColor Cyan
+
+Write-Host 'Modrinth...'
 $hash = @{}
-$mods | ForEach-Object { $hash[$_.FullName] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA1).Hash.ToLower() }
+$files | Where-Object { $_.Extension -in '.jar', '.zip' } | ForEach-Object {
+    $h = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA1 -ErrorAction SilentlyContinue
+    if ($h) { $hash[$_.FullName] = $h.Hash.ToLower() }
+}
 $known = $null
-if ($mods.Count) {
+if ($hash.Count) {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $json = @{hashes=@($hash.Values); algorithm='sha1'} | ConvertTo-Json
-        $known = Invoke-RestMethod -Method Post -Uri 'https://api.modrinth.com/v2/version_files' -ContentType 'application/json' -Body $json -UserAgent 'SS-Checker' -TimeoutSec 20
+        $known = Invoke-RestMethod -Method Post -Uri 'https://api.modrinth.com/v2/version_files' -ContentType 'application/json' -Body $json -UserAgent 'SS-Checker' -TimeoutSec 30
     } catch { Add-Row 'warn' 'Modrinth' 'بررسی Hash انجام نشد' 'اتصال برقرار نشد' }
 }
-foreach ($f in $mods) {
-    $verified = $known -and $known.PSObject.Properties[$hash[$f.FullName]]
-    if ($f.Name -match $cheat) { Add-Row 'bad' 'Mods' $f.FullName 'اسم چیت در نام فایل' }
-    elseif ($verified) { Add-Row 'ok' 'Mods' $f.FullName 'فایل اصلی ثبت‌شده در Modrinth' }
+
+# متن لاگ‌ها و کانفیگ‌ها (فایل gz هم باز می‌شود)
+function Test-Text($path) {
+    $fs = $null
+    try {
+        $fs = New-Object IO.FileStream($path, 'Open', 'Read', 'ReadWrite')
+        $src = $fs
+        if ($path -like '*.gz') { $src = New-Object IO.Compression.GZipStream($fs, [IO.Compression.CompressionMode]::Decompress) }
+        $reader = New-Object IO.StreamReader($src)
+        if ($reader.ReadToEnd() -match $code) { return $Matches[0] }
+    } catch {} finally { if ($fs) { $fs.Dispose() } }
+}
+
+Write-Host 'Scanning all files (this can take a few minutes)...'
+$i = 0
+foreach ($file in $files) {
+    $i++
+    if ($i % 100 -eq 0) { Write-Progress -Activity 'Scanning' -Status "$i / $($files.Count)" -PercentComplete ($i * 100 / $files.Count) }
+    $path = $file.FullName
+    $x = $file.Extension.ToLower()
+    $section = if ($path -match '\\mods\\') { 'Mods' } else { 'Files' }
+
+    # داده پنهان پشت فایل
+    Get-Item -LiteralPath $path -Stream * -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Stream -notin ':$DATA', 'Zone.Identifier', 'SmartScreen' -and $_.Length -gt 1KB } |
+    ForEach-Object {
+        $level = if ($_.Stream -match $cheat) { 'bad' } else { 'warn' }
+        Add-Row $level 'ADS' $path "داده پنهان: $($_.Stream) ($([int]($_.Length/1KB)) KB)"
+    }
+
+    $verified = $known -and $hash[$path] -and $known.PSObject.Properties[$hash[$path]]
+    $magic = ''
+    if ($file.Length -gt 3) { $magic = Get-Magic $path }
+    $hit = $null
+    if (-not $verified -and ($x -in '.jar', '.zip' -or $magic -ceq 'PK') -and $file.Length -lt 200MB) { $hit = Test-Jar $path }
+    $how = Test-Hidden $file
+
+    if ($file.Name -match $cheat) { Add-Row 'bad' $section $path 'اسم چیت در نام فایل' }
+    elseif ($hit -and $hit -ne 'ERROR') { Add-Row 'bad' $section $path $hit }
+    elseif ($magic -ceq 'MZ' -and $x -notin '.exe', '.dll', '.node', '.pyd') { Add-Row 'warn' 'Fake extension' $path 'در اصل exe یا dll است' }
+    elseif ($x -eq '.ahk') { Add-Row 'warn' $section $path 'اسکریپت AutoHotkey' }
+    elseif ($how) { Add-Row 'warn' 'Hidden' $path $how }
+    elseif ($hit -eq 'ERROR' -and $x -eq '.jar') { Add-Row 'warn' $section $path 'jar باز نشد' }
     else {
-        $hit = Test-Jar $f.FullName
-        if ($hit -eq 'ERROR') { Add-Row 'warn' 'Mods' $f.FullName 'jar باز نشد' }
-        elseif ($hit) { Add-Row 'bad' 'Mods' $f.FullName $hit }
-        else { Add-Row 'warn' 'Mods' $f.FullName 'در Modrinth پیدا نشد (ناشناس)' }
+        $word = $null
+        if ($path -match '\.(log|log\.gz|txt|json|cfg|toml|properties)$' -and $file.Length -lt 5MB) { $word = Test-Text $path }
+        if ($word) { Add-Row 'warn' 'Logs' $path "کلمه '$word' داخل متن (ممکن است فقط چت باشد)" }
+        elseif ($verified) { Add-Row 'ok' $section $path 'فایل اصلی ثبت‌شده در Modrinth' }
+        elseif ($section -eq 'Mods' -and $x -eq '.jar') { Add-Row 'warn' 'Mods' $path 'در Modrinth پیدا نشد (ناشناس)' }
+        elseif ($x -in '.jar', '.zip', '.exe', '.dll') { Add-Row 'ok' $section $path 'مورد مشکوکی پیدا نشد' }
+        else { Write-Host "Check $($file.Name)  [OK]" -ForegroundColor Green }
     }
 }
-
-Write-Host 'Files...'
-$dirs = @(
-    "$env:USERPROFILE\Downloads",
-    [Environment]::GetFolderPath('Desktop'),
-    [Environment]::GetFolderPath('MyDocuments'),
-    $env:TEMP,
-    $env:APPDATA
-)
-Get-ChildItem $dirs -Recurse -Depth 3 -Force -File -ErrorAction SilentlyContinue |
-Where-Object { $_.Extension -match $ext -and $_.FullName -notmatch $other -and $_.FullName -notlike "$mc\mods\*" -and $_.FullName -notlike "$mc\versions\*" } | ForEach-Object {
-    if ($_.Name -match $cheat) { Add-Row 'bad' 'Files' $_.FullName "اسم مشکوک به چیت | $($_.LastWriteTime)" }
-    elseif ($_.Extension -match '^\.(jar|ahk)$' -and $_.LastWriteTime -gt (Get-Date).AddDays(-3) -and $_.FullName -match '\\(Temp|Downloads|Desktop)\\') {
-        Add-Row 'warn' 'Files' $_.FullName "فایل تازه | $($_.LastWriteTime)"
-    }
-    else { Write-Host "Check $($_.Name)  [OK]" -ForegroundColor Green }
-}
-
-Write-Host 'Content / Fake extension...'
-$scan = @("$env:USERPROFILE\Downloads", [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments'), $env:TEMP, $mc)
-Get-ChildItem $scan -Recurse -Depth 3 -Force -File -ErrorAction SilentlyContinue |
-Where-Object { $_.Extension -match '^\.(jar|zip|png|jpe?g|gif|txt|log|cfg|mp3|mp4|pdf)$' -and $_.Length -gt 3 -and $_.Length -lt 50MB -and $_.FullName -notmatch $other -and $_.FullName -notlike "$mc\mods\*" -and $_.FullName -notlike "$mc\versions\*" -and $_.FullName -notlike "$mc\libraries\*" } | ForEach-Object {
-    $file = $_
-    if ($file.Extension -eq '.jar') {
-        $hit = Test-Jar $file.FullName
-        if ($hit -and $hit -ne 'ERROR') { Add-Row 'bad' 'Content' $file.FullName $hit }
-        return
-    }
-    if ($file.Extension -eq '.zip') { return }
-    $magic = Get-Magic $file.FullName
-    if ($magic -ceq 'MZ') { Add-Row 'warn' 'Fake extension' $file.FullName 'در اصل exe یا dll است' }
-    elseif ($magic -ceq 'PK') {
-        $hit = Test-Jar $file.FullName
-        if ($hit -and $hit -ne 'ERROR') { Add-Row 'bad' 'Fake extension' $file.FullName $hit }
-        else {
-            try {
-                $z = [IO.Compression.ZipFile]::OpenRead($file.FullName)
-                if ($z.Entries | Where-Object Name -like '*.class') { Add-Row 'warn' 'Fake extension' $file.FullName 'در اصل jar است' }
-                $z.Dispose()
-            } catch {}
-        }
-    }
-}
+Write-Progress -Activity 'Scanning' -Completed
 
 Write-Host 'Java...'
 Get-CimInstance Win32_Process -Filter "Name='javaw.exe' OR Name='java.exe'" | ForEach-Object {
@@ -225,7 +219,7 @@ $ok   = @($rows | Where-Object Level -eq 'ok').Count
 
 $titles = [ordered]@{
     'Hidden'='فایل‌های مخفی'; 'ADS'='داده پنهان پشت فایل'; 'Java'='بازی در حال اجرا'; 'Mods'='مادها'
-    'Files'='فایل‌های سیستم'; 'Content'='محتوای داخل فایل'; 'Fake extension'='پسوند قلابی'
+    'Files'='فایل‌های کلاینت'; 'Logs'='لاگ‌ها و کانفیگ‌ها'; 'Fake extension'='پسوند قلابی'
     'RecycleBin'='سطل زباله'; 'Deleted'='پاک‌شده‌ها'; 'Renamed'='تغییر نام‌ها'
     'Modrinth'='وضعیت Modrinth'; 'Deleted / Renamed'='تاریخچه حذف'
 }
